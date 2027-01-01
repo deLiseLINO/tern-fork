@@ -26,6 +26,8 @@ import java.io.OutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -197,7 +199,8 @@ public final class ImeReplayTest {
     /**
      * The keyboard's pictures: content://keyboard/N holds a PNG signature and the byte N.
      * "slow" holds 1 once the test lets it, "stuck" never ends, "deaf" never even opens,
-     * and "huge" goes on past what is read of a picture.
+     * and "huge" goes on past what is read of a picture. "wide" and "small" are bitmaps
+     * in a format programs don't read, one wider than is re-encoded.
      */
     private static final class Pictures extends ContentProvider {
         @Override
@@ -222,6 +225,10 @@ public final class ImeReplayTest {
 
         private static void write(String item, ParcelFileDescriptor to) {
             try (OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(to)) {
+                if (item.equals("wide") || item.equals("small")) {
+                    out.write(bitmap(item.equals("wide") ? 16385 : 16));
+                    return;
+                }
                 out.write(PNG);
                 if (item.equals("huge")) {
                     byte[] chunk = new byte[1 << 20];
@@ -237,6 +244,15 @@ public final class ImeReplayTest {
             } catch (IOException | InterruptedException e) {
                 // The reader gave up, as it does on "huge".
             }
+        }
+
+        /** A black BMP file one pixel high, of {@code width} 24-bit pixels. */
+        private static byte[] bitmap(int width) {
+            int row = (width * 3 + 3) & ~3;
+            ByteBuffer bmp = ByteBuffer.allocate(54 + row).order(ByteOrder.LITTLE_ENDIAN);
+            bmp.put((byte) 'B').put((byte) 'M').putInt(54 + row).putInt(0).putInt(54);
+            bmp.putInt(40).putInt(width).putInt(1).putShort((short) 1).putShort((short) 24);
+            return bmp.array();
         }
 
         @Override
@@ -984,6 +1000,9 @@ public final class ImeReplayTest {
         SystemClock.sleep(200);
         expectRead("a picture once the stuck ones expired", insert(k, "5"), 1000, 5);
         expectRead("a picture too large", insert(k, "huge"), wait, NONE);
+        // The byte a JPEG file has where the other pictures have their number.
+        expectRead("a picture programs don't read", insert(k, "small"), wait, 'I');
+        expectRead("one too wide to decode", insert(k, "wide"), wait, NONE);
         System.out.println("ok terminal: broken providers hold up nothing");
     }
 
