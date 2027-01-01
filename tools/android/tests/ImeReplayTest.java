@@ -1,7 +1,17 @@
 package so.stencil.platform;
 
+import android.content.ClipDescription;
+import android.content.ContentProvider;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
+import android.content.ContextWrapper;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Handler;
 import android.os.Looper;
+import android.os.Message;
+import android.os.ParcelFileDescriptor;
 import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.View;
@@ -9,11 +19,20 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputContentInfo;
 
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Keyboards' input connection calls, replayed into the activity's real
@@ -141,6 +160,74 @@ public final class ImeReplayTest {
     public static void edit(long generation, long seq, int kind, String text, int start, int end) {
         if (generation == session) {
             sim.handle(seq, kind, text, start, end);
+        }
+    }
+
+    /** Called by the shim for each picture the activity sends native code. */
+    public static void picture(long generation, long seq, byte[] bytes) {
+        if (generation == session) {
+            pictures.add((int) bytes[0]);
+        }
+    }
+
+    // The pictures native code got, each by its only byte.
+    private static final ArrayList<Integer> pictures = new ArrayList<>();
+    // What the activity posts to its UI thread, for the test to run.
+    private static final LinkedBlockingQueue<Runnable> posted = new LinkedBlockingQueue<>();
+    // Opens once a picture was read and posted.
+    private static volatile CountDownLatch read;
+
+    /**
+     * The keyboard's pictures: content://keyboard/N holds the byte N. The first is slow:
+     * it opens once another was read, or after a while when none is read before it.
+     */
+    private static final class Pictures extends ContentProvider {
+        @Override
+        public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
+            int picture = Integer.parseInt(uri.getLastPathSegment());
+            try {
+                if (picture == 1) {
+                    read.await(300, TimeUnit.MILLISECONDS);
+                }
+                ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
+                try (OutputStream out =
+                        new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])) {
+                    out.write(picture);
+                }
+                return pipe[0];
+            } catch (IOException | InterruptedException e) {
+                throw new FileNotFoundException(e.toString());
+            }
+        }
+
+        @Override
+        public boolean onCreate() {
+            return true;
+        }
+
+        @Override
+        public String getType(Uri uri) {
+            return "image/png";
+        }
+
+        @Override
+        public Cursor query(Uri uri, String[] columns, String where, String[] args, String order) {
+            return null;
+        }
+
+        @Override
+        public Uri insert(Uri uri, ContentValues values) {
+            return null;
+        }
+
+        @Override
+        public int delete(Uri uri, String where, String[] args) {
+            return 0;
+        }
+
+        @Override
+        public int update(Uri uri, ContentValues values, String where, String[] args) {
+            return 0;
         }
     }
 
@@ -693,6 +780,12 @@ public final class ImeReplayTest {
         }
         composing.call(() -> composing.ic().commitText("你", 1));
         check("only the selected candidate reaches the terminal", composing, "你");
+        if (!Arrays.equals(composing.info.contentMimeTypes, new String[] {"image/*"})) {
+            throw new AssertionError("the terminal offers keyboards no pictures");
+        }
+        if (composing.ic().commitContent(content("item", "video/mp4"), 0, null)) {
+            throw new AssertionError("the terminal took a video from the keyboard");
+        }
         // The program's prompt starts, then stops, taking prose: no generation starts,
         // but the keyboard reads each input type in a new connection.
         for (boolean prose : new boolean[] {true, false}) {
@@ -715,7 +808,49 @@ public final class ImeReplayTest {
             if ((secret.info.imeOptions & EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) == 0) {
                 throw new AssertionError("secret field allows personalized learning");
             }
+            if (secret.info.contentMimeTypes != null
+                    || secret.ic().commitContent(content("item", "image/png"), 0, null)) {
+                throw new AssertionError("secret field takes the keyboard's pictures");
+            }
         }
+    }
+
+    /** What a keyboard inserts: {@code item} of its provider, of type {@code mime}. */
+    private static InputContentInfo content(String item, String mime) {
+        return new InputContentInfo(Uri.parse("content://keyboard/" + item),
+                new ClipDescription("", new String[] {mime}));
+    }
+
+    /** Two pictures picked in quick succession, the first slower to read. */
+    private static void picturesKeepTheirOrder(boolean field) {
+        start(field, "");
+        Keyboard k = new Keyboard("pictures");
+        pictures.clear();
+        posted.clear();
+        read = new CountDownLatch(1);
+        for (int n = 1; n <= 2; n++) {
+            if (!k.ic().commitContent(content(String.valueOf(n), "image/png"), 0, null)) {
+                throw new AssertionError("the keyboard's picture " + n + " was refused");
+            }
+        }
+        for (int n = 1; n <= 2; n++) {
+            Runnable next;
+            try {
+                next = posted.poll(10, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+            if (next == null) {
+                throw new AssertionError("only " + (n - 1) + " of 2 pictures were read");
+            }
+            next.run();
+        }
+        List<Integer> picked = Arrays.asList(1, 2);
+        if (!pictures.equals(picked)) {
+            throw new AssertionError("pictures picked as " + picked + " went in as " + pictures);
+        }
+        System.out.println("ok " + (field ? "field" : prose ? "prose terminal" : "terminal")
+                + (lagged ? ", late reports" : "") + ": pictures keep their order");
     }
 
     private static void webLayerTranslation() {
@@ -760,7 +895,29 @@ public final class ImeReplayTest {
         Method attach = android.content.ContextWrapper.class.getDeclaredMethod(
                 "attachBaseContext", Context.class);
         attach.setAccessible(true);
-        attach.invoke(activity, system);
+        // A resolver without a context of its own asks for the process's application.
+        android.app.Application application = new android.app.Application();
+        attach.invoke(application, system);
+        Field initial = threadClass.getDeclaredField("mInitialApplication");
+        initial.setAccessible(true);
+        initial.set(thread, application);
+        ContentResolver keyboard = ContentResolver.wrap(new Pictures());
+        attach.invoke(activity, new ContextWrapper(system) {
+            @Override
+            public ContentResolver getContentResolver() {
+                return keyboard;
+            }
+        });
+        Field handler = android.app.Activity.class.getDeclaredField("mHandler");
+        handler.setAccessible(true);
+        handler.set(activity, new Handler(Looper.getMainLooper()) {
+            @Override
+            public boolean sendMessageAtTime(Message message, long uptimeMillis) {
+                posted.add(message.getCallback());
+                read.countDown();
+                return true;
+            }
+        });
         Field theme = android.view.ContextThemeWrapper.class.getDeclaredField("mTheme");
         theme.setAccessible(true);
         theme.set(activity, system.getTheme());
@@ -832,6 +989,7 @@ public final class ImeReplayTest {
                         anySoftKeyboardResumesWord();
                     }
                 },
+                () -> picturesKeepTheirOrder(field),
             };
             for (Runnable c : cases) {
                 try {
@@ -847,5 +1005,7 @@ public final class ImeReplayTest {
             System.exit(1);
         }
         System.out.println("Android IME replay passed");
+        // The activity's picture thread outlives main and would keep the process up.
+        System.exit(0);
     }
 }

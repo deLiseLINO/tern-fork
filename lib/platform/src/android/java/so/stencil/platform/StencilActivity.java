@@ -51,6 +51,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.ExtractedText;
 import android.view.inputmethod.ExtractedTextRequest;
 import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputContentInfo;
 import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.view.inputmethod.SurroundingText;
@@ -70,6 +71,8 @@ import java.text.BreakIterator;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 
 /**
  * NativeActivity's surface and input queue, with web pages over the surface, an
@@ -181,6 +184,8 @@ public final class StencilActivity extends NativeActivity {
 
     private static native void nativeEdit(
             long generation, long seq, int kind, String text, int start, int end);
+
+    private static native void nativePicture(long generation, long seq, byte[] bytes);
 
     private static native void nativeInsets(
             boolean keyboardVisible, int backGestureLeft, int backGestureRight);
@@ -933,9 +938,10 @@ public final class StencilActivity extends NativeActivity {
     }
 
     /**
-     * Called by native code on its thread (clipboard.rs): {@code bytes}, a copied
-     * picture of a type native code doesn't read (HEIC), as a JPEG, or as a PNG when
-     * it has transparency; null when the system can't decode it either.
+     * {@code bytes}, a picture of a type native code doesn't read (HEIC), as a JPEG, or
+     * as a PNG when it has transparency; null when the system can't decode it either.
+     * Called by native code on its thread for a copied picture (clipboard.rs), and on
+     * their own thread for a keyboard's pictures.
      */
     public static byte[] transcodePicture(byte[] bytes) {
         try {
@@ -1570,6 +1576,52 @@ public final class StencilActivity extends NativeActivity {
         nativeEdit(session, seq, kind, text, start, end);
     }
 
+    // One thread, so pictures picked in quick succession go in in that order.
+    private static final Executor KEYBOARD_PICTURES = Executors.newSingleThreadExecutor(
+            task -> new Thread(task, "stencil-keyboard-picture"));
+
+    /**
+     * Reads the picture {@code content} a keyboard inserts into the input of generation
+     * {@code session} (off the UI thread, after those inserted before it) and sends it
+     * to native code; a type programs don't read (HEIC) is re-encoded first.
+     */
+    private void insertPicture(long session, InputContentInfo content) {
+        ContentResolver resolver = getContentResolver();
+        KEYBOARD_PICTURES.execute(() -> {
+            byte[] bytes;
+            try {
+                bytes = readAll(resolver, content.getContentUri());
+                if (nativePictureType(bytes) == null) {
+                    bytes = transcodePicture(bytes);
+                }
+            } catch (IOException | RuntimeException | OutOfMemoryError e) {
+                Log.w(TAG, "cannot read the keyboard's picture", e);
+                return;
+            } finally {
+                content.releasePermission();
+            }
+            if (bytes == null) {
+                Log.w(TAG, "cannot decode the keyboard's picture");
+                return;
+            }
+            final byte[] picture = bytes;
+            runOnUiThread(() -> sendPicture(session, picture));
+        });
+    }
+
+    /** Sends a keyboard's picture to native code while its input is still focused. */
+    private void sendPicture(long session, byte[] bytes) {
+        if (session != generation || !inputEnabled) {
+            Log.w(TAG, "focus moved before the keyboard's picture was read");
+            return;
+        }
+        if (editor.connection != null) {
+            editor.connection.settle();
+        }
+        lastSeq = ++nextSeq;
+        nativePicture(session, lastSeq, bytes);
+    }
+
     /**
      * Called by native code on the UI thread: the floating text toolbar beside
      * window pixels {@code left..right, top..bottom} offering the items given, until
@@ -1816,6 +1868,9 @@ public final class StencilActivity extends NativeActivity {
                     | EditorInfo.IME_FLAG_NO_FULLSCREEN
                     | (secretKeys ? EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING : 0);
             info.initialCapsMode = 0;
+            if (!secretKeys) {
+                info.contentMimeTypes = new String[] {FileMediaCatalog.IMAGE};
+            }
             FieldMirror mirror = field != null && field.session == generation ? field : null;
             if (mirror == null) {
                 info.inputType = secretKeys ? SECRET_INPUT_TYPE
@@ -1965,6 +2020,29 @@ public final class StencilActivity extends NativeActivity {
             finishComposingText();
             // BaseInputConnection supplies Enter down/up through our sendKeyEvent.
             return super.performEditorAction(actionCode);
+        }
+
+        /** Ends the composition before something other than text goes in. */
+        void settle() {
+            finishComposingText();
+        }
+
+        @Override
+        public boolean commitContent(InputContentInfo content, int flags, Bundle options) {
+            if (!isActive() || secretKeys
+                    || !content.getDescription().hasMimeType(FileMediaCatalog.IMAGE)) {
+                return false;
+            }
+            if ((flags & InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0) {
+                try {
+                    content.requestPermission();
+                } catch (RuntimeException e) {
+                    Log.w(TAG, "cannot open the keyboard's picture", e);
+                    return false;
+                }
+            }
+            insertPicture(session, content);
+            return true;
         }
     }
 
@@ -2700,10 +2778,15 @@ public final class StencilActivity extends NativeActivity {
             if (command < 0) {
                 return false;
             }
-            finishComposingText();
-            committed.setLength(0);
+            settle();
             send(COMMAND, "", command, 0);
             return true;
+        }
+
+        @Override
+        void settle() {
+            super.settle();
+            committed.setLength(0);
         }
     }
 

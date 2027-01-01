@@ -21,7 +21,7 @@ use jni::{
 	Env, EnvUnowned, JavaVM, NativeMethod,
 	errors::ThrowRuntimeExAndDefault,
 	jni_sig, jni_str,
-	objects::{JClass, JObject, JObjectArray, JString, JValue},
+	objects::{JByteArray, JClass, JObject, JObjectArray, JString, JValue},
 	sys::{jboolean, jint, jlong},
 };
 
@@ -53,6 +53,9 @@ pub(super) enum Edit {
 	Delete { before: usize, after: usize },
 	/// An input connection's context-menu action, or the edit menu's.
 	Command(EditCommand),
+	/// A picture the keyboard inserts (its clipboard panel, a GIF or a
+	/// sticker), in its file format: pasted like a copied one.
+	Picture(Vec<u8>),
 	/// An explicit IME key (Backspace, Enter, arrows, or a shortcut).
 	Key(VirtualKey),
 	/// The connection mirroring a field moved its selection to UTF-16
@@ -194,18 +197,23 @@ impl Ime {
 			// borrow neither deletes it nor escapes the attachment.
 			let object = unsafe { JObject::from_raw(env, activity.activity_as_ptr().cast()) };
 			let class = env.get_object_class(&object)?;
-			// SAFETY: nativeEdit, nativeInsets, nativeKeyboardSlide,
-			// nativeOpenUrl, nativeReceived and nativeMemoryShort are static
-			// and their Java signatures exactly match native_edit's,
-			// native_insets', native_keyboard_slide's, native_open_url's,
-			// native_received's and native_memory_short's JNI arguments and
-			// void returns.
+			// SAFETY: nativeEdit, nativePicture, nativeInsets,
+			// nativeKeyboardSlide, nativeOpenUrl, nativeReceived and
+			// nativeMemoryShort are static and their Java signatures exactly
+			// match native_edit's, native_picture's, native_insets',
+			// native_keyboard_slide's, native_open_url's, native_received's
+			// and native_memory_short's JNI arguments and void returns.
 			unsafe {
 				env.register_native_methods(class, &[
 					NativeMethod::from_raw_parts(
 						jni_str!("nativeEdit"),
 						jni_str!("(JJILjava/lang/String;II)V"),
 						native_edit as *mut c_void,
+					),
+					NativeMethod::from_raw_parts(
+						jni_str!("nativePicture"),
+						jni_str!("(JJ[B)V"),
+						native_picture as *mut c_void,
 					),
 					NativeMethod::from_raw_parts(
 						jni_str!("nativeInsets"),
@@ -465,6 +473,32 @@ extern "system" fn native_edit<'local>(
 			7 => Edit::Select { anchor: count(start), focus: count(end) },
 			_ => return Ok(()),
 		};
+		if bridge
+			.sender
+			.send(Pending { generation, seq, edit })
+			.is_ok()
+		{
+			bridge.wake.wake();
+		}
+		Ok(())
+	})
+	.resolve::<ThrowRuntimeExAndDefault>();
+}
+
+/// Called only by `StencilActivity.nativePicture` on its UI thread, once a
+/// picture the keyboard inserted was read.
+extern "system" fn native_picture<'local>(
+	mut env: EnvUnowned<'local>,
+	_class: JClass<'local>,
+	generation: jlong,
+	seq: jlong,
+	bytes: JByteArray<'local>,
+) {
+	env.with_env(|env| -> jni::errors::Result<()> {
+		let Some(bridge) = BRIDGE.get() else {
+			return Ok(());
+		};
+		let edit = Edit::Picture(env.convert_byte_array(&bytes)?);
 		if bridge
 			.sender
 			.send(Pending { generation, seq, edit })

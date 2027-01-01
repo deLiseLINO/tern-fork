@@ -465,7 +465,7 @@ fn picture_image(
 
 /// The size and straight-alpha pixels of `bytes`, in a format stencil-image
 /// reads, as an image at scale 1.
-fn decode(bytes: &[u8]) -> Option<Image> {
+pub(super) fn decode(bytes: &[u8]) -> Option<Image> {
 	let format = stencil_image::Format::sniff(bytes)?;
 	let image = stencil_image::decode(format, bytes, stencil_image::Limits::NONE)
 		.inspect_err(|error| tracing::debug!(%error, "cannot decode the clipboard picture"))

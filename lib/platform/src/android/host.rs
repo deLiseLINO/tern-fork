@@ -416,7 +416,13 @@ impl Host {
 	/// The first Android clipboard item's coerced text. An empty string is
 	/// distinct from an absent clip; unavailable or denied reads return
 	/// `None`, as does an item that is only a copied picture.
+	///
+	/// While a picture the keyboard inserted is pasted, it stands for the
+	/// clipboard in this and the other reads.
 	pub fn clipboard_text(&self) -> Option<String> {
+		if self.state.inserted.borrow().is_some() {
+			return None;
+		}
 		super::clipboard::text(&self.state.activity)
 	}
 
@@ -430,6 +436,12 @@ impl Host {
 	/// decoded as the image; an item that is only a picture has no text.
 	/// Other files and arbitrary provider-backed formats are not transferred.
 	pub fn clipboard(&self) -> ClipboardData {
+		if let Some((_, bytes)) = &*self.state.inserted.borrow() {
+			return ClipboardData {
+				image: super::clipboard::decode(bytes),
+				..ClipboardData::default()
+			};
+		}
 		super::clipboard::read(&self.state.activity)
 	}
 
@@ -439,11 +451,17 @@ impl Host {
 	///
 	/// Android: [`Self::clipboard`] with `image` dropped.
 	pub fn clipboard_undecoded(&self) -> ClipboardData {
+		if self.state.inserted.borrow().is_some() {
+			return ClipboardData::default();
+		}
 		ClipboardData { image: None, ..self.clipboard() }
 	}
 
 	/// The actual primary clip's MIME types, including unsupported formats.
 	pub fn clipboard_types(&self) -> Vec<String> {
+		if let Some((mime, _)) = &*self.state.inserted.borrow() {
+			return vec![mime.clone()];
+		}
 		super::clipboard::types(&self.state.activity)
 	}
 
@@ -452,6 +470,13 @@ impl Host {
 	/// (`image/png`, `image/jpeg`, `image/gif` or `image/webp`), in clipboard
 	/// MIME order. Unsupported or unreadable values are omitted.
 	pub fn clipboard_flavors(&self, types: &[&str]) -> Vec<(String, Vec<u8>)> {
+		if let Some((mime, bytes)) = &*self.state.inserted.borrow() {
+			return if types.contains(&mime.as_str()) {
+				vec![(mime.clone(), bytes.clone())]
+			} else {
+				Vec::new()
+			};
+		}
 		super::clipboard::flavors(&self.state.activity, types)
 	}
 
