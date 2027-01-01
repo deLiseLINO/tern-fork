@@ -150,6 +150,14 @@ pub fn focused(app: &Tern) -> Option<Mode> {
 	view.contains_focus(&app.ui).then(|| view.mode())
 }
 
+/// The pane whose composer's draft the focused editor edits: its program
+/// takes the files and pictures pasted there ([`attach::paste`]).
+pub fn focused_composer(app: &Tern) -> Option<u64> {
+	focused(app)?;
+	let open = app.draft.open.as_ref()?;
+	open.composer().map(|_| open.pane)
+}
+
 /// Whether ⌃G is the draft editor's: it is open, or the focused grid's
 /// composer holds a draft to open.
 pub fn applies(app: &Tern) -> bool {

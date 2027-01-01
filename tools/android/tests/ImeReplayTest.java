@@ -8,10 +8,9 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.database.Cursor;
 import android.net.Uri;
-import android.os.Handler;
 import android.os.Looper;
-import android.os.Message;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import android.text.InputType;
 import android.view.KeyEvent;
 import android.view.View;
@@ -29,10 +28,10 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Keyboards' input connection calls, replayed into the activity's real
@@ -49,6 +48,7 @@ public final class ImeReplayTest {
     private static final int DELETE = 2;
     private static final int KEY_DOWN = 4;
     private static final int SELECT = 7;
+    private static final int PICTURE = 8;
 
     private static StencilActivity activity;
     private static View view;
@@ -159,44 +159,83 @@ public final class ImeReplayTest {
     /** Called by the shim (ime_replay.c) for each edit the activity sends native code. */
     public static void edit(long generation, long seq, int kind, String text, int start, int end) {
         if (generation == session) {
+            if (kind == PICTURE) {
+                places.add(start);
+            }
             sim.handle(seq, kind, text, start, end);
         }
     }
 
-    /** Called by the shim for each picture the activity sends native code. */
-    public static void picture(long generation, long seq, byte[] bytes) {
-        if (generation == session) {
-            pictures.add((int) bytes[0]);
+    /** Called by the shim once picture {@code id} was read, or (null) was given up. */
+    public static void pictureRead(int id, byte[] bytes) {
+        synchronized (reads) {
+            // Native code takes the first answer for a picture, as here.
+            if (!reads.containsKey(id)) {
+                reads.put(id, bytes == null ? NONE : (int) bytes[PNG.length]);
+                reads.notifyAll();
+            }
         }
     }
 
-    // The pictures native code got, each by its only byte.
-    private static final ArrayList<Integer> pictures = new ArrayList<>();
-    // What the activity posts to its UI thread, for the test to run.
-    private static final LinkedBlockingQueue<Runnable> posted = new LinkedBlockingQueue<>();
-    // Opens once a picture was read and posted.
-    private static volatile CountDownLatch read;
+    // What a picture that was given up reads as.
+    private static final int NONE = -1;
+    private static final byte[] PNG = {(byte) 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+    // The pictures' numbers, in the order they took their places among the edits.
+    private static final ArrayList<Integer> places = new ArrayList<>();
+    // What each picture's number read as: the byte after its PNG signature, or NONE.
+    private static final HashMap<Integer, Integer> reads = new HashMap<>();
+    // Lets the provider finish content://keyboard/slow.
+    private static volatile CountDownLatch slow = new CountDownLatch(0);
+    // The writing ends of content://keyboard/stuck, kept open for good.
+    private static final List<ParcelFileDescriptor> stuck =
+            Collections.synchronizedList(new ArrayList<>());
+    // The pictures the provider was asked to open.
+    private static final List<Uri> opened = Collections.synchronizedList(new ArrayList<>());
+    // The package the activity runs as; null for the system context's.
+    private static String ownPackage;
 
     /**
-     * The keyboard's pictures: content://keyboard/N holds the byte N. The first is slow:
-     * it opens once another was read, or after a while when none is read before it.
+     * The keyboard's pictures: content://keyboard/N holds a PNG signature and the byte N.
+     * "slow" holds 1 once the test lets it, "stuck" never ends, "deaf" never even opens,
+     * and "huge" goes on past what is read of a picture.
      */
     private static final class Pictures extends ContentProvider {
         @Override
         public ParcelFileDescriptor openFile(Uri uri, String mode) throws FileNotFoundException {
-            int picture = Integer.parseInt(uri.getLastPathSegment());
+            opened.add(uri);
+            String item = uri.getLastPathSegment();
             try {
-                if (picture == 1) {
-                    read.await(300, TimeUnit.MILLISECONDS);
+                if (item.equals("deaf")) {
+                    new CountDownLatch(1).await();
                 }
                 ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
-                try (OutputStream out =
-                        new ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])) {
-                    out.write(picture);
+                if (item.equals("stuck")) {
+                    stuck.add(pipe[1]);
+                    return pipe[0];
                 }
+                new Thread(() -> write(item, pipe[1])).start();
                 return pipe[0];
             } catch (IOException | InterruptedException e) {
                 throw new FileNotFoundException(e.toString());
+            }
+        }
+
+        private static void write(String item, ParcelFileDescriptor to) {
+            try (OutputStream out = new ParcelFileDescriptor.AutoCloseOutputStream(to)) {
+                out.write(PNG);
+                if (item.equals("huge")) {
+                    byte[] chunk = new byte[1 << 20];
+                    for (int n = 0; n <= StencilActivity.MAX_PICTURE_BYTES >> 20; n++) {
+                        out.write(chunk);
+                    }
+                } else if (item.equals("slow")) {
+                    slow.await();
+                    out.write(1);
+                } else {
+                    out.write(Integer.parseInt(item));
+                }
+            } catch (IOException | InterruptedException e) {
+                // The reader gave up, as it does on "huge".
             }
         }
 
@@ -333,7 +372,7 @@ public final class ImeReplayTest {
         } else {
             activity.setTextField(session, 0, null, 0, 0, prose, false);
         }
-        activity.setTextInput(session, true, false, raw, secret);
+        activity.setTextInput(session, true, false, raw, secret, !secret);
     }
 
     private static void check(String name, Keyboard keyboard, String expected) {
@@ -786,6 +825,16 @@ public final class ImeReplayTest {
         if (composing.ic().commitContent(content("item", "video/mp4"), 0, null)) {
             throw new AssertionError("the terminal took a video from the keyboard");
         }
+        // A plain text field, or a program that reads no pastes.
+        session++;
+        activity.setTextInput(session, true, false, false, false, false);
+        Keyboard plain = new Keyboard("input without pictures" + system);
+        if (plain.info.contentMimeTypes != null
+                || plain.ic().commitContent(content("1", "image/png"), 0, null)) {
+            throw new AssertionError("an input that takes no pictures took the keyboard's");
+        }
+        start(false, "");
+        composing.connect();
         // The program's prompt starts, then stops, taking prose: no generation starts,
         // but the keyboard reads each input type in a new connection.
         for (boolean prose : new boolean[] {true, false}) {
@@ -821,36 +870,146 @@ public final class ImeReplayTest {
                 new ClipDescription("", new String[] {mime}));
     }
 
-    /** Two pictures picked in quick succession, the first slower to read. */
-    private static void picturesKeepTheirOrder(boolean field) {
+    /** Inserts {@code item}, which takes its place at once: the picture's number. */
+    private static int insert(Keyboard k, String item) {
+        int before = places.size();
+        if (!k.ic().commitContent(content(item, "image/png"), 0, null)) {
+            throw new AssertionError("the keyboard's picture " + item + " was refused");
+        }
+        if (places.size() != before + 1) {
+            throw new AssertionError("picture " + item + " took no place among the edits");
+        }
+        return places.get(before);
+    }
+
+    /** What picture {@code id} read as, waiting for it at most {@code ms}. */
+    private static int readAs(int id, long ms) {
+        long deadline = SystemClock.uptimeMillis() + ms;
+        synchronized (reads) {
+            while (!reads.containsKey(id)) {
+                long left = deadline - SystemClock.uptimeMillis();
+                if (left <= 0) {
+                    throw new AssertionError("picture " + id + " got no answer in " + ms + " ms");
+                }
+                try {
+                    reads.wait(left);
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+            }
+            return reads.get(id);
+        }
+    }
+
+    private static void expectRead(String name, int id, long ms, int expected) {
+        int got = readAs(id, ms);
+        if (got != expected) {
+            throw new AssertionError(name + ": read as " + got + ", not " + expected);
+        }
+    }
+
+    /**
+     * A slow picture, another and Return: each goes to native code in the order the user
+     * made them, before the slow one was read, and each picture gets its own bytes.
+     */
+    private static void picturesKeepTheirPlace(boolean field) {
         start(field, "");
         Keyboard k = new Keyboard("pictures");
-        pictures.clear();
-        posted.clear();
-        read = new CountDownLatch(1);
-        for (int n = 1; n <= 2; n++) {
-            if (!k.ic().commitContent(content(String.valueOf(n), "image/png"), 0, null)) {
-                throw new AssertionError("the keyboard's picture " + n + " was refused");
+        slow = new CountDownLatch(1);
+        int first = insert(k, "slow");
+        int second = insert(k, "2");
+        k.ic().sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER));
+        ArrayList<String> kinds = new ArrayList<>();
+        for (String edit : sim.edits) {
+            if (edit.startsWith(PICTURE + ":") || edit.startsWith(KEY_DOWN + ":")) {
+                kinds.add(edit.substring(0, 1));
             }
         }
-        for (int n = 1; n <= 2; n++) {
-            Runnable next;
-            try {
-                next = posted.poll(10, TimeUnit.SECONDS);
-            } catch (InterruptedException e) {
-                throw new AssertionError(e);
-            }
-            if (next == null) {
-                throw new AssertionError("only " + (n - 1) + " of 2 pictures were read");
-            }
-            next.run();
+        if (!kinds.equals(Arrays.asList("8", "8", "4"))) {
+            throw new AssertionError("pictures, then Return went in as " + sim.edits);
         }
-        List<Integer> picked = Arrays.asList(1, 2);
-        if (!pictures.equals(picked)) {
-            throw new AssertionError("pictures picked as " + picked + " went in as " + pictures);
-        }
+        expectRead("the quick picture", second, 1000, 2);
+        slow.countDown();
+        expectRead("the slow picture", first, 1000, 1);
         System.out.println("ok " + (field ? "field" : prose ? "prose terminal" : "terminal")
-                + (lagged ? ", late reports" : "") + ": pictures keep their order");
+                + (lagged ? ", late reports" : "") + ": pictures keep their place");
+    }
+
+    /**
+     * The field is replaced in the same generation while a picture is read: its place
+     * was taken before, nothing more goes in when it comes, and the old connection takes
+     * no other.
+     */
+    private static void restartDuringRead() {
+        start(true, "");
+        Keyboard k = new Keyboard("restart");
+        slow = new CountDownLatch(1);
+        int id = insert(k, "slow");
+        InputConnection old = k.ic();
+        activity.setTextField(session, Long.MAX_VALUE, "other", 5, 5, true, live);
+        k.connect();
+        k.ic().setComposingText("wo", 1);
+        int edits = sim.edits.size();
+        slow.countDown();
+        expectRead("the picture read across a restart", id, 1000, 1);
+        if (sim.edits.size() != edits) {
+            throw new AssertionError("a late picture edited the new connection: " + sim.edits);
+        }
+        if (old.commitContent(content("2", "image/png"), 0, null)) {
+            throw new AssertionError("a connection that was replaced took a picture");
+        }
+        System.out.println("ok field: a restart leaves the picture its place");
+    }
+
+    /**
+     * Providers that never finish hold up no other picture, are given up in time and
+     * are only so many at once; a picture too large is given up too.
+     */
+    private static void brokenProviders() {
+        start(false, "");
+        Keyboard k = new Keyboard("broken providers");
+        long wait = StencilActivity.PICTURE_READ_MS + 1000;
+        int never = insert(k, "stuck");
+        int deaf = insert(k, "deaf");
+        expectRead("a picture after stuck ones", insert(k, "3"), 1000, 3);
+        int more = insert(k, "stuck");
+        int last = insert(k, "stuck");
+        if (k.ic().commitContent(content("4", "image/png"), 0, null)) {
+            throw new AssertionError("more pictures were taken than are read at once");
+        }
+        for (int id : new int[] {never, deaf, more, last}) {
+            expectRead("a provider that never finishes", id, wait, NONE);
+        }
+        // The places of those given up are free again, all but the deaf one's.
+        SystemClock.sleep(200);
+        expectRead("a picture once the stuck ones expired", insert(k, "5"), 1000, 5);
+        expectRead("a picture too large", insert(k, "huge"), wait, NONE);
+        System.out.println("ok terminal: broken providers hold up nothing");
+    }
+
+    /** A keyboard can't have the activity read its own package's providers. */
+    private static void ownProviders() {
+        start(false, "");
+        Keyboard k = new Keyboard("own providers");
+        int before = places.size();
+        opened.clear();
+        ownPackage = "com.android.providers.settings";
+        try {
+            for (String authority : new String[] {"settings", "0@settings"}) {
+                InputContentInfo own = new InputContentInfo(
+                        Uri.parse("content://" + authority + "/1"),
+                        new ClipDescription("", new String[] {"image/png"}));
+                if (k.ic().commitContent(own, 0, null)) {
+                    throw new AssertionError("took a picture of its own provider " + authority);
+                }
+            }
+        } finally {
+            ownPackage = null;
+        }
+        if (places.size() != before || !opened.isEmpty()) {
+            throw new AssertionError("its own provider was opened: " + opened);
+        }
+        System.out.println("ok terminal: its own providers are refused");
     }
 
     private static void webLayerTranslation() {
@@ -907,15 +1066,10 @@ public final class ImeReplayTest {
             public ContentResolver getContentResolver() {
                 return keyboard;
             }
-        });
-        Field handler = android.app.Activity.class.getDeclaredField("mHandler");
-        handler.setAccessible(true);
-        handler.set(activity, new Handler(Looper.getMainLooper()) {
+
             @Override
-            public boolean sendMessageAtTime(Message message, long uptimeMillis) {
-                posted.add(message.getCallback());
-                read.countDown();
-                return true;
+            public String getPackageName() {
+                return ownPackage != null ? ownPackage : super.getPackageName();
             }
         });
         Field theme = android.view.ContextThemeWrapper.class.getDeclaredField("mTheme");
@@ -989,7 +1143,15 @@ public final class ImeReplayTest {
                         anySoftKeyboardResumesWord();
                     }
                 },
-                () -> picturesKeepTheirOrder(field),
+                () -> picturesKeepTheirPlace(field),
+                () -> {
+                    // Neither depends on the mode.
+                    if (field && !lagged) {
+                        restartDuringRead();
+                        ownProviders();
+                        brokenProviders();
+                    }
+                },
             };
             for (Runnable c : cases) {
                 try {
@@ -1005,7 +1167,7 @@ public final class ImeReplayTest {
             System.exit(1);
         }
         System.out.println("Android IME replay passed");
-        // The activity's picture thread outlives main and would keep the process up.
+        // The provider that never opens would keep the process up.
         System.exit(0);
     }
 }

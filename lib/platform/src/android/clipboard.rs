@@ -14,7 +14,10 @@
 //! the Java UI thread is needed for `ClipboardManager` or the picture's
 //! provider.
 
-use std::sync::Arc;
+use std::{
+	sync::{Arc, OnceLock},
+	time::{Duration, Instant},
+};
 
 use android_activity::AndroidApp;
 use jni::{
@@ -24,11 +27,101 @@ use jni::{
 	objects::{JByteArray, JObject, JString, JValue},
 };
 use stencil_filetype::{
-	clipboard::{Text, picture_from_mime},
+	clipboard::{Text, picture_from_mime, sniff_picture},
 	mime,
 };
 
 use crate::{ClipboardData, Image};
+
+/// The largest picture decoded here.
+const LIMITS: stencil_image::Limits =
+	stencil_image::Limits { side: 16_384, pixels: 64 * 1024 * 1024 };
+
+/// How long a paste waits for a picture the keyboard inserts, from when it
+/// was picked; the paste is dropped after that. What is typed meanwhile waits
+/// behind it, and the activity gives up reading then too
+/// (`StencilActivity.PICTURE_READ_MS`).
+const INSERT_WAIT: Duration = Duration::from_millis(1_800);
+
+/// A picture the keyboard inserts, as the clipboard its paste reads: the
+/// activity may still be reading it, so reads wait for it, off the UI
+/// thread ([`Clipboard::detach`](crate::Clipboard::detach)).
+#[derive(Clone)]
+pub(super) struct Inserted(Arc<Inserting>);
+
+struct Inserting {
+	/// Gets the picture's bytes; closed when it could not be read.
+	answer:   flume::Receiver<Vec<u8>>,
+	/// When reads stop waiting.
+	deadline: Instant,
+	/// What came, with its MIME type, once a read waited for it.
+	picture:  OnceLock<Option<(String, Vec<u8>)>>,
+}
+
+impl Inserted {
+	/// The picture just picked, whose bytes `answer` gets.
+	pub fn new(answer: flume::Receiver<Vec<u8>>) -> Self {
+		Self(Arc::new(Inserting {
+			answer,
+			deadline: Instant::now() + INSERT_WAIT,
+			picture: OnceLock::new(),
+		}))
+	}
+
+	/// The picture's MIME type and bytes, waiting for them at most until
+	/// the deadline.
+	fn picture(&self) -> Option<&(String, Vec<u8>)> {
+		let Inserting { answer, deadline, picture } = &*self.0;
+		picture
+			.get_or_init(|| {
+				let bytes = answer
+					.recv_deadline(*deadline)
+					.inspect_err(|error| tracing::info!(%error, "no picture came from the keyboard"))
+					.ok()?;
+				let kind = sniff_picture(&bytes)?;
+				Some((kind.mime().to_owned(), bytes))
+			})
+			.as_ref()
+	}
+}
+
+impl crate::Clipboard for Inserted {
+	fn text(&self) -> Option<String> {
+		None
+	}
+
+	fn data(&self) -> ClipboardData {
+		ClipboardData {
+			image: self.picture().and_then(|(_, bytes)| decode(bytes)),
+			..ClipboardData::default()
+		}
+	}
+
+	fn data_undecoded(&self) -> ClipboardData {
+		ClipboardData::default()
+	}
+
+	fn types(&self) -> Vec<String> {
+		self
+			.picture()
+			.map(|(mime, _)| mime.clone())
+			.into_iter()
+			.collect()
+	}
+
+	fn flavors(&self, types: &[&str]) -> Vec<(String, Vec<u8>)> {
+		self
+			.picture()
+			.filter(|(mime, _)| types.contains(&mime.as_str()))
+			.cloned()
+			.into_iter()
+			.collect()
+	}
+
+	fn withdrawn(&self) -> bool {
+		self.picture().is_none()
+	}
+}
 
 /// A picture the primary clip holds.
 struct Picture {
@@ -464,10 +557,10 @@ fn picture_image(
 }
 
 /// The size and straight-alpha pixels of `bytes`, in a format stencil-image
-/// reads, as an image at scale 1.
-pub(super) fn decode(bytes: &[u8]) -> Option<Image> {
+/// reads and within [`LIMITS`], as an image at scale 1.
+fn decode(bytes: &[u8]) -> Option<Image> {
 	let format = stencil_image::Format::sniff(bytes)?;
-	let image = stencil_image::decode(format, bytes, stencil_image::Limits::NONE)
+	let image = stencil_image::decode(format, bytes, LIMITS)
 		.inspect_err(|error| tracing::debug!(%error, "cannot decode the clipboard picture"))
 		.ok()?;
 	Some(Image {

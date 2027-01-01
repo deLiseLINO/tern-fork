@@ -350,9 +350,9 @@ pub(crate) struct State {
 	edge_touch:    RefCell<Option<input::EdgeTouch>>,
 	/// The Java input connection and its ordered edits.
 	ime:           ime::Ime,
-	/// The picture the keyboard inserted (MIME type, bytes) while it is
-	/// pasted: the clipboard reads answer with it.
-	inserted:      RefCell<Option<(String, Vec<u8>)>>,
+	/// The picture the keyboard inserted while its paste is delivered: what
+	/// that paste reads in place of the clipboard.
+	inserted:      RefCell<Option<clipboard::Inserted>>,
 	/// The system pickers' answers, as Java reports them.
 	picker:        picker::Picker,
 	/// How the share sheets ended, as Java reports them.
@@ -1056,14 +1056,8 @@ impl Looper {
 				ime::Edit::Command(command) => {
 					self.dispatch(Event::Command(command));
 				},
-				ime::Edit::Picture(bytes) => {
-					let Some(kind) = stencil_filetype::clipboard::sniff_picture(&bytes) else {
-						continue;
-					};
-					self
-						.state
-						.inserted
-						.replace(Some((kind.mime().to_owned(), bytes)));
+				ime::Edit::Picture(picture) => {
+					self.state.inserted.replace(Some(picture));
 					self.dispatch(Event::Command(crate::EditCommand::Paste));
 					self.state.inserted.replace(None);
 				},

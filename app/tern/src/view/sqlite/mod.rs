@@ -5072,6 +5072,52 @@ mod access_tests {
 			assert_eq!(app.session.pane(id).is_none(), closes, "button {button}");
 		}
 	}
+
+	/// Browse Data's grid takes pictures from Tern's own Paste alone, not from
+	/// the host's, which a keyboard's picture comes by: it must not offer to
+	/// take one and then drop it.
+	#[test]
+	fn the_grid_offers_keyboards_no_pictures() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut app = Tern::new(Session::new(Settings::default(), dir.path().to_path_buf(), true));
+		app.session.set_wake(stencil_thread::Wake::Noop);
+		app.ui.set_viewport(1280.0, 800.0, 1.0);
+		let id = app
+			.session
+			.new_sqlite(Target::Memory, Start::Open, Where::Beside);
+		let until = |app: &mut Tern, what: &str, done: &dyn Fn(&SqliteView) -> bool| {
+			let deadline = web_time::Instant::now() + std::time::Duration::from_secs(10);
+			while !app.stage.registered::<SqliteView>(id).is_some_and(done) {
+				assert!(web_time::Instant::now() < deadline, "gave up waiting for {what}");
+				app.poll();
+				app.render();
+				std::thread::sleep(std::time::Duration::from_millis(5));
+			}
+		};
+		until(&mut app, "the database", &SqliteView::is_open);
+		let batch = super::Op::Batch {
+			sql:        String::from("CREATE TABLE t (a)"),
+			mode:       stencil_db::sqlite::run::Batch::Revertible,
+			undo_point: true,
+		};
+		let view = app.stage.registered_mut::<SqliteView>(id).unwrap();
+		view.submit("a table", true, batch);
+		until(&mut app, "its table", &|view| !view.schema.is_empty());
+
+		super::browse::new_tab(&mut app, id, None);
+		super::browse::focus_grid(&mut app, id);
+		let areas = app
+			.stage
+			.registered::<SqliteView>(id)
+			.unwrap()
+			.pane(&app.ui)
+			.areas;
+		assert!(app.ui.focused_within(areas).is_some(), "the grid has the keys");
+		assert!(super::wants_image(&app), "its own Paste takes an image");
+		crate::view::window::publish_pictures(&mut app);
+		let input = app.ui.focused().expect("the grid");
+		assert!(!app.ui.takes_pictures(input));
+	}
 }
 
 #[cfg(all(test, desktop))]

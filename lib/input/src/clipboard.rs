@@ -128,6 +128,13 @@ pub trait Clipboard {
 	/// The raw bytes of each of `types` present, in clipboard order (the
 	/// first of each type).
 	fn flavors(&self, types: &[&str]) -> Vec<(String, Vec<u8>)>;
+	/// Whether what this clipboard stands for never came (a picture whose
+	/// provider failed or ran out of time), which waits for it as the other
+	/// reads do: its paste is dropped, where an empty clipboard's still tells
+	/// a program that something was pasted. Never by default.
+	fn withdrawn(&self) -> bool {
+		false
+	}
 	/// A reader of this same clipboard for a worker thread, where reading it
 	/// can wait on another app: the system clipboard, whose owner hands its
 	/// data over on request (promised or delayed flavors, another X11 or

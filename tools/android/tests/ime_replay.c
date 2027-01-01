@@ -1,7 +1,9 @@
 // The native side of StencilActivity for ImeReplayTest: nativeEdit hands each
 // edit to the test's simulated native field (ImeReplayTest.edit) instead of
-// the app's queue, and nativePicture each picture to ImeReplayTest.picture.
+// the app's queue, and nativePictureRead each picture read to
+// ImeReplayTest.pictureRead.
 #include <jni.h>
+#include <string.h>
 
 JNIEXPORT void JNICALL Java_so_stencil_platform_StencilActivity_nativeEdit(
 		JNIEnv *env, jclass activity, jlong generation, jlong seq, jint kind, jstring text,
@@ -19,24 +21,29 @@ JNIEXPORT void JNICALL Java_so_stencil_platform_StencilActivity_nativeEdit(
 	(*env)->DeleteLocalRef(env, test);
 }
 
-JNIEXPORT void JNICALL Java_so_stencil_platform_StencilActivity_nativePicture(
-		JNIEnv *env, jclass activity, jlong generation, jlong seq, jbyteArray bytes) {
+JNIEXPORT void JNICALL Java_so_stencil_platform_StencilActivity_nativePictureRead(
+		JNIEnv *env, jclass activity, jint id, jbyteArray bytes) {
 	(void)activity;
 	jclass test = (*env)->FindClass(env, "so/stencil/platform/ImeReplayTest");
 	if (test == NULL) {
 		return;
 	}
-	jmethodID picture = (*env)->GetStaticMethodID(env, test, "picture", "(JJ[B)V");
-	if (picture != NULL) {
-		(*env)->CallStaticVoidMethod(env, test, picture, generation, seq, bytes);
+	jmethodID read = (*env)->GetStaticMethodID(env, test, "pictureRead", "(I[B)V");
+	if (read != NULL) {
+		(*env)->CallStaticVoidMethod(env, test, read, id, bytes);
 	}
 	(*env)->DeleteLocalRef(env, test);
 }
 
-// Every picture the test inserts is of a type programs read.
+// Only the PNGs the test inserts are of a type programs read.
 JNIEXPORT jstring JNICALL Java_so_stencil_platform_StencilActivity_nativePictureType(
 		JNIEnv *env, jclass activity, jbyteArray bytes) {
 	(void)activity;
-	(void)bytes;
-	return (*env)->NewStringUTF(env, "image/png");
+	static const jbyte png[8] = {(jbyte)0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+	jbyte head[8];
+	if ((*env)->GetArrayLength(env, bytes) < 8) {
+		return NULL;
+	}
+	(*env)->GetByteArrayRegion(env, bytes, 0, 8, head);
+	return memcmp(head, png, sizeof png) == 0 ? (*env)->NewStringUTF(env, "image/png") : NULL;
 }

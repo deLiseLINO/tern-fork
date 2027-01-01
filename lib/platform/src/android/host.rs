@@ -244,7 +244,8 @@ impl Host {
 	/// selection, and the app answers each with the field's new state before
 	/// it returns. A prose field ([`TextInput::autocorrect`]) gets the
 	/// keyboard's suggestions and autocorrection, a secret one
-	/// ([`TextInput::secret`]) a password keyboard. Focus moving or the
+	/// ([`TextInput::secret`]) a password keyboard, and one taking pictures
+	/// ([`TextInput::pictures`]) those the keyboard has. Focus moving or the
 	/// field's text or selection changing closes the edit menu.
 	pub fn set_text_input(&mut self, input: Option<&TextInput>) {
 		let edited = self.state.ime.set_field(
@@ -255,6 +256,10 @@ impl Host {
 			.state
 			.ime
 			.set_secret(input.is_some_and(|input| input.secret));
+		self
+			.state
+			.ime
+			.set_pictures(input.is_some_and(|input| input.pictures));
 		let element = input.map(|input| input.element);
 		let was = self.state.text_input.replace(element);
 		if element.is_none() || was.is_none() {
@@ -416,13 +421,7 @@ impl Host {
 	/// The first Android clipboard item's coerced text. An empty string is
 	/// distinct from an absent clip; unavailable or denied reads return
 	/// `None`, as does an item that is only a copied picture.
-	///
-	/// While a picture the keyboard inserted is pasted, it stands for the
-	/// clipboard in this and the other reads.
 	pub fn clipboard_text(&self) -> Option<String> {
-		if self.state.inserted.borrow().is_some() {
-			return None;
-		}
 		super::clipboard::text(&self.state.activity)
 	}
 
@@ -436,12 +435,6 @@ impl Host {
 	/// decoded as the image; an item that is only a picture has no text.
 	/// Other files and arbitrary provider-backed formats are not transferred.
 	pub fn clipboard(&self) -> ClipboardData {
-		if let Some((_, bytes)) = &*self.state.inserted.borrow() {
-			return ClipboardData {
-				image: super::clipboard::decode(bytes),
-				..ClipboardData::default()
-			};
-		}
 		super::clipboard::read(&self.state.activity)
 	}
 
@@ -451,17 +444,11 @@ impl Host {
 	///
 	/// Android: [`Self::clipboard`] with `image` dropped.
 	pub fn clipboard_undecoded(&self) -> ClipboardData {
-		if self.state.inserted.borrow().is_some() {
-			return ClipboardData::default();
-		}
 		ClipboardData { image: None, ..self.clipboard() }
 	}
 
 	/// The actual primary clip's MIME types, including unsupported formats.
 	pub fn clipboard_types(&self) -> Vec<String> {
-		if let Some((mime, _)) = &*self.state.inserted.borrow() {
-			return vec![mime.clone()];
-		}
 		super::clipboard::types(&self.state.activity)
 	}
 
@@ -470,14 +457,16 @@ impl Host {
 	/// (`image/png`, `image/jpeg`, `image/gif` or `image/webp`), in clipboard
 	/// MIME order. Unsupported or unreadable values are omitted.
 	pub fn clipboard_flavors(&self, types: &[&str]) -> Vec<(String, Vec<u8>)> {
-		if let Some((mime, bytes)) = &*self.state.inserted.borrow() {
-			return if types.contains(&mime.as_str()) {
-				vec![(mime.clone(), bytes.clone())]
-			} else {
-				Vec::new()
-			};
-		}
 		super::clipboard::flavors(&self.state.activity, types)
+	}
+
+	/// The picture the keyboard inserted, while its paste is delivered: it
+	/// stands for the clipboard there, read off the UI thread
+	/// ([`Clipboard::detach`](crate::Clipboard::detach)). `None` for every
+	/// other paste.
+	pub(crate) fn inserted_picture(&self) -> Option<Box<dyn crate::Clipboard + Send>> {
+		let picture = self.state.inserted.borrow().clone()?;
+		Some(Box::new(picture))
 	}
 
 	/// Writes text and HTML together; equivalent UTF-8 custom flavors are
