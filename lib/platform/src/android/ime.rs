@@ -11,6 +11,7 @@ use std::{
 		OnceLock,
 		atomic::{AtomicBool, AtomicI32, Ordering},
 	},
+	time::Instant,
 };
 
 use android_activity::{
@@ -27,7 +28,11 @@ use jni::{
 use parking_lot::Mutex;
 use stencil_hash::HashMap;
 
-use super::{clipboard::Inserted, field::FieldSync, input::VirtualKey};
+use super::{
+	field::FieldSync,
+	input::VirtualKey,
+	inserted::{INSERT_WAIT, Inserted, Places},
+};
 use crate::{EditCommand, ShareData, TextField, input::utf16_to_byte};
 
 /// The most Backspace or Delete presses one [`Edit::Delete`] side replays.
@@ -93,6 +98,8 @@ struct Bridge {
 	/// Where the activity's reads of the keyboard's pictures go, by the
 	/// number it gave each ([`Edit::Picture`]).
 	pictures: Mutex<HashMap<jint, flume::Sender<Vec<u8>>>>,
+	/// Bounds the pictures waiting to be pasted.
+	places:   Places,
 	wake:     AndroidAppWaker,
 }
 
@@ -184,8 +191,10 @@ pub(super) struct Ime {
 	/// The focused input takes pictures: the keyboard offers its own
 	/// ([`Ime::set_pictures`]).
 	pictures:      Cell<bool>,
-	/// A new connection is due: `raw`, `secret` or `pictures` changed, or the
-	/// app ended the composition itself ([`Ime::restart`]).
+	/// `pictures` changed and Java has yet to hear of it.
+	reoffer:       Cell<bool>,
+	/// A new connection is due: `raw` or `secret` changed, or the app ended
+	/// the composition itself ([`Ime::restart`]).
 	restart:       Cell<bool>,
 	/// Whether the native document currently displays a composition.
 	pub composing: Cell<bool>,
@@ -206,18 +215,24 @@ impl Ime {
 			// borrow neither deletes it nor escapes the attachment.
 			let object = unsafe { JObject::from_raw(env, activity.activity_as_ptr().cast()) };
 			let class = env.get_object_class(&object)?;
-			// SAFETY: nativeEdit, nativePictureRead, nativeInsets,
-			// nativeKeyboardSlide, nativeOpenUrl, nativeReceived and
-			// nativeMemoryShort are static and their Java signatures exactly
-			// match native_edit's, native_picture_read's, native_insets',
-			// native_keyboard_slide's, native_open_url's, native_received's
-			// and native_memory_short's JNI arguments and void returns.
+			// SAFETY: nativeEdit, nativePictureRoom, nativePictureRead,
+			// nativeInsets, nativeKeyboardSlide, nativeOpenUrl, nativeReceived
+			// and nativeMemoryShort are static and their Java signatures
+			// exactly match native_edit's, native_picture_room's,
+			// native_picture_read's, native_insets', native_keyboard_slide's,
+			// native_open_url's, native_received's and native_memory_short's
+			// JNI arguments and returns.
 			unsafe {
 				env.register_native_methods(class, &[
 					NativeMethod::from_raw_parts(
 						jni_str!("nativeEdit"),
 						jni_str!("(JJILjava/lang/String;II)V"),
 						native_edit as *mut c_void,
+					),
+					NativeMethod::from_raw_parts(
+						jni_str!("nativePictureRoom"),
+						jni_str!("()Z"),
+						native_picture_room as *mut c_void,
 					),
 					NativeMethod::from_raw_parts(
 						jni_str!("nativePictureRead"),
@@ -259,6 +274,7 @@ impl Ime {
 					sender,
 					arrivals: arrival_sender,
 					pictures: Mutex::default(),
+					places: Places::default(),
 					wake: activity.create_waker(),
 				})
 				.is_ok(),
@@ -279,6 +295,7 @@ impl Ime {
 			raw: Cell::new(false),
 			secret: Cell::new(false),
 			pictures: Cell::new(false),
+			reoffer: Cell::new(false),
 			restart: Cell::new(false),
 			composing: Cell::new(false),
 			field: RefCell::new(FieldSync::default()),
@@ -292,8 +309,8 @@ impl Ime {
 	/// commits into a field other than its own. A tap forces another show
 	/// request after the user dismissed the keyboard with Back. Raw keys
 	/// turning on or off ([`Ime::set_raw`]), a secret input's
-	/// ([`Ime::set_secret`]), one taking pictures ([`Ime::set_pictures`]) and
-	/// [`Ime::restart`] start a new connection too.
+	/// ([`Ime::set_secret`]) and [`Ime::restart`] start a new connection too;
+	/// one taking pictures ([`Ime::set_pictures`]) only tells Java.
 	/// Returns a canceled composition.
 	pub fn sync(
 		&self,
@@ -302,9 +319,10 @@ impl Ime {
 		shown: bool,
 		tapped: bool,
 	) -> bool {
+		let reoffer = self.reoffer.replace(false);
 		let restart = (self.input.replace(input) != input) | self.restart.replace(false);
 		let visibility = self.shown.replace(shown) != shown;
-		if !restart && !visibility && !tapped {
+		if !restart && !visibility && !tapped && !reoffer {
 			return false;
 		}
 		if restart {
@@ -340,10 +358,12 @@ impl Ime {
 	}
 
 	/// Whether the focused input takes pictures, which keyboards read as they
-	/// connect; a change becomes a new connection on the next [`Ime::sync`].
+	/// connect. Java hears of a change on the next [`Ime::sync`] and connects
+	/// the keyboard anew in the same generation once it composes nothing: only
+	/// Java knows that without a race.
 	pub fn set_pictures(&self, pictures: bool) {
 		if self.pictures.replace(pictures) != pictures {
-			self.restart.set(true);
+			self.reoffer.set(true);
 		}
 	}
 
@@ -500,7 +520,7 @@ extern "system" fn native_edit<'local>(
 			8 => {
 				let (answer, picture) = flume::bounded(1);
 				bridge.pictures.lock().insert(start, answer);
-				Edit::Picture(Inserted::new(picture))
+				Edit::Picture(bridge.places.take(picture, Instant::now() + INSERT_WAIT))
 			},
 			_ => return Ok(()),
 		};
@@ -514,6 +534,15 @@ extern "system" fn native_edit<'local>(
 		Ok(())
 	})
 	.resolve::<ThrowRuntimeExAndDefault>();
+}
+
+/// Called only by `StencilActivity.nativePictureRoom` on its UI thread,
+/// before it takes a picture.
+extern "system" fn native_picture_room<'local>(
+	_env: EnvUnowned<'local>,
+	_class: JClass<'local>,
+) -> jboolean {
+	BRIDGE.get().is_some_and(|bridge| bridge.places.room())
 }
 
 /// Called only by `StencilActivity.nativePictureRead`, on any thread, once

@@ -67,6 +67,7 @@ mod hint;
 mod host;
 mod ime;
 mod input;
+mod inserted;
 #[cfg(feature = "notifications")]
 mod live;
 mod moves;
@@ -352,7 +353,7 @@ pub(crate) struct State {
 	ime:           ime::Ime,
 	/// The picture the keyboard inserted while its paste is delivered: what
 	/// that paste reads in place of the clipboard.
-	inserted:      RefCell<Option<clipboard::Inserted>>,
+	inserted:      RefCell<Option<inserted::Inserted>>,
 	/// The system pickers' answers, as Java reports them.
 	picker:        picker::Picker,
 	/// How the share sheets ended, as Java reports them.

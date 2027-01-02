@@ -150,12 +150,18 @@ pub fn focused(app: &Tern) -> Option<Mode> {
 	view.contains_focus(&app.ui).then(|| view.mode())
 }
 
-/// The pane whose composer's draft the focused editor edits: its program
-/// takes the files and pictures pasted there ([`attach::paste`]).
+/// The pane whose composer's draft has the keyboard in its text, not in the
+/// editor's find bar: its program takes the files and pictures pasted there
+/// ([`attach::paste`]).
 pub fn focused_composer(app: &Tern) -> Option<u64> {
-	focused(app)?;
-	let open = app.draft.open.as_ref()?;
-	open.composer().map(|_| open.pane)
+	let open = app.draft.open.as_ref().filter(|o| o.composer().is_some())?;
+	let view = open.view.view(&app.ui)?;
+	let focused = app.ui.focused()?;
+	// The source view's find bar is inside its text's root.
+	let finding = view
+		.find_bar(&app.ui)
+		.is_some_and(|bar| focused == bar || app.ui.ancestors(focused).any(|a| a == bar));
+	(view.editing(&app.ui) && !finding).then_some(open.pane)
 }
 
 /// Whether ⌃G is the draft editor's: it is open, or the focused grid's
@@ -1080,7 +1086,7 @@ pub fn state(app: &mut Tern) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
 	use stencil_ui::{InputEvent, Key, KeyPress, Modifiers};
 
 	use super::*;
@@ -1097,6 +1103,15 @@ mod tests {
 		open_local(&mut app, id, text, Source::Recovered);
 		mode(&mut app, Mode::Rendered);
 		app
+	}
+
+	/// Opens pane `pane`'s composer draft `text` in the editor, its source
+	/// holding the keyboard.
+	pub(in crate::view) fn compose(app: &mut Tern, pane: u64, text: &str) {
+		open_local(app, pane, text, Source::Recovered);
+		let open = app.draft.open.as_mut().expect("the draft");
+		open.source =
+			Source::Composer(Composer { node: String::from("composer"), was: (text.to_owned(), 0) });
 	}
 
 	#[test]

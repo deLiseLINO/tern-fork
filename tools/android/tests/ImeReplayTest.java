@@ -26,6 +26,7 @@ import java.io.OutputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
@@ -34,6 +35,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.function.BooleanSupplier;
 
 /**
  * Keyboards' input connection calls, replayed into the activity's real
@@ -171,11 +173,13 @@ public final class ImeReplayTest {
     /** Called by the shim once picture {@code id} was read, or (null) was given up. */
     public static void pictureRead(int id, byte[] bytes) {
         synchronized (reads) {
-            // Native code takes the first answer for a picture, as here.
-            if (!reads.containsKey(id)) {
-                reads.put(id, bytes == null ? NONE : (int) bytes[PNG.length]);
-                reads.notifyAll();
+            // Native code is answered exactly once for each picture.
+            if (reads.containsKey(id)) {
+                answeredTwice = true;
+                return;
             }
+            reads.put(id, bytes == null ? NONE : (int) bytes[PNG.length]);
+            reads.notifyAll();
         }
     }
 
@@ -186,8 +190,14 @@ public final class ImeReplayTest {
     private static final ArrayList<Integer> places = new ArrayList<>();
     // What each picture's number read as: the byte after its PNG signature, or NONE.
     private static final HashMap<Integer, Integer> reads = new HashMap<>();
+    // A picture was answered more than once.
+    private static volatile boolean answeredTwice;
+    // Native code has room for another picture (read by the shim).
+    static volatile boolean room = true;
     // Lets the provider finish content://keyboard/slow.
     private static volatile CountDownLatch slow = new CountDownLatch(0);
+    // Lets the provider open content://keyboard/deaf.
+    private static volatile CountDownLatch deaf = new CountDownLatch(0);
     // The writing ends of content://keyboard/stuck, kept open for good.
     private static final List<ParcelFileDescriptor> stuck =
             Collections.synchronizedList(new ArrayList<>());
@@ -198,7 +208,8 @@ public final class ImeReplayTest {
 
     /**
      * The keyboard's pictures: content://keyboard/N holds a PNG signature and the byte N.
-     * "slow" holds 1 once the test lets it, "stuck" never ends, "deaf" never even opens,
+     * "slow" holds 1 once the test lets it, "stuck" never ends, "deaf" ignores its
+     * cancellation and opens, holding 1, only once the test lets it,
      * and "huge" goes on past what is read of a picture. "wide" and "small" are bitmaps
      * in a format programs don't read, one wider than is re-encoded.
      */
@@ -209,7 +220,7 @@ public final class ImeReplayTest {
             String item = uri.getLastPathSegment();
             try {
                 if (item.equals("deaf")) {
-                    new CountDownLatch(1).await();
+                    deaf.await();
                 }
                 ParcelFileDescriptor[] pipe = ParcelFileDescriptor.createPipe();
                 if (item.equals("stuck")) {
@@ -237,6 +248,8 @@ public final class ImeReplayTest {
                     }
                 } else if (item.equals("slow")) {
                     slow.await();
+                    out.write(1);
+                } else if (item.equals("deaf")) {
                     out.write(1);
                 } else {
                     out.write(Integer.parseInt(item));
@@ -978,32 +991,190 @@ public final class ImeReplayTest {
     }
 
     /**
-     * Providers that never finish hold up no other picture, are given up in time and
-     * are only so many at once; a picture too large is given up too.
+     * The program stops taking pictures in the middle of a word: the word stays and is
+     * committed once, and only then does the keyboard connect anew, offered none.
+     */
+    private static void pictureToggleKeepsTheWord(boolean field) {
+        start(field, "");
+        Keyboard k = new Keyboard("picture toggle");
+        k.call(() -> k.ic().setComposingText("wor", 1));
+        InputConnection old = k.ic();
+        activity.setTextInput(session, true, false, false, false, false);
+        if (!sim.preedit.equals("wor")) {
+            throw new AssertionError("the toggle dropped the composition: " + sim.edits);
+        }
+        if (!old.commitText("word", 1)) {
+            throw new AssertionError("the toggle closed the connection mid-word");
+        }
+        if (field) {
+            settle();
+        } else {
+            activity.setTextField(session, Long.MAX_VALUE, null, 0, 0, prose, false);
+        }
+        if (!sim.text.equals("word") || !sim.preedit.isEmpty()) {
+            throw new AssertionError("the word went in as '" + sim.text + "': " + sim.edits);
+        }
+        if (old.commitText("stale", 1)) {
+            throw new AssertionError("the keyboard was not connected anew after the word");
+        }
+        k.connect();
+        if (k.info.contentMimeTypes != null) {
+            throw new AssertionError("the new connection still offers pictures");
+        }
+        System.out.println("ok " + (field ? "field" : prose ? "prose terminal" : "terminal")
+                + ": a picture toggle keeps the word being typed");
+    }
+
+    /** Waits at most {@code ms} until {@code done}. */
+    private static void until(String what, long ms, BooleanSupplier done) {
+        long deadline = SystemClock.uptimeMillis() + ms;
+        while (!done.getAsBoolean()) {
+            if (SystemClock.uptimeMillis() > deadline) {
+                throw new AssertionError(what + " took more than " + ms + " ms");
+            }
+            SystemClock.sleep(5);
+        }
+    }
+
+    /**
+     * Providers that never finish hold up no other picture and are given up in time;
+     * a picture too large is given up too.
      */
     private static void brokenProviders() {
         start(false, "");
         Keyboard k = new Keyboard("broken providers");
         long wait = StencilActivity.PICTURE_READ_MS + 1000;
+        int threads = StencilActivity.PICTURE_THREADS.availablePermits();
         int never = insert(k, "stuck");
-        int deaf = insert(k, "deaf");
-        expectRead("a picture after stuck ones", insert(k, "3"), 1000, 3);
         int more = insert(k, "stuck");
-        int last = insert(k, "stuck");
-        if (k.ic().commitContent(content("4", "image/png"), 0, null)) {
-            throw new AssertionError("more pictures were taken than are read at once");
-        }
-        for (int id : new int[] {never, deaf, more, last}) {
-            expectRead("a provider that never finishes", id, wait, NONE);
-        }
-        // The places of those given up are free again, all but the deaf one's.
-        SystemClock.sleep(200);
-        expectRead("a picture once the stuck ones expired", insert(k, "5"), 1000, 5);
+        expectRead("a picture after stuck ones", insert(k, "3"), 1000, 3);
+        expectRead("a provider that never finishes", never, wait, NONE);
+        expectRead("a provider that never finishes", more, wait, NONE);
+        until("giving up stuck providers", 1000,
+                () -> StencilActivity.PICTURE_THREADS.availablePermits() == threads);
         expectRead("a picture too large", insert(k, "huge"), wait, NONE);
         // The byte a JPEG file has where the other pictures have their number.
         expectRead("a picture programs don't read", insert(k, "small"), wait, 'I');
         expectRead("one too wide to decode", insert(k, "wide"), wait, NONE);
+        room = false;
+        opened.clear();
+        try {
+            if (k.ic().commitContent(content("4", "image/png"), 0, null) || !opened.isEmpty()) {
+                throw new AssertionError("a picture was taken that native code has no room for");
+            }
+        } finally {
+            room = true;
+        }
+        expectRead("a picture once there is room", insert(k, "5"), 1000, 5);
         System.out.println("ok terminal: broken providers hold up nothing");
+    }
+
+    /**
+     * Providers that hang as they open use up only their own input's reads: the next
+     * input still takes pictures, until the threads of all inputs together run out.
+     */
+    private static void hungProviders() {
+        int threads = StencilActivity.PICTURE_THREADS.availablePermits();
+        deaf = new CountDownLatch(1);
+        ArrayList<Integer> hung = new ArrayList<>();
+        try {
+            while (StencilActivity.PICTURE_THREADS.availablePermits() > 0) {
+                start(false, "");
+                Keyboard k = new Keyboard("hung providers");
+                expectRead("a picture in an input after hung ones", insert(k, "6"), 1000, 6);
+                int before = hung.size();
+                while (k.ic().commitContent(content("deaf", "image/png"), 0, null)) {
+                    hung.add(places.get(places.size() - 1));
+                }
+                int took = hung.size() - before;
+                if (took == 0 || took >= threads) {
+                    throw new AssertionError("one input hung " + took + " of " + threads);
+                }
+            }
+            for (int id : hung) {
+                expectRead("a provider that hangs", id, StencilActivity.PICTURE_READ_MS + 1000,
+                        NONE);
+            }
+        } finally {
+            deaf.countDown();
+        }
+        until("the hung providers' return", 2000,
+                () -> StencilActivity.PICTURE_THREADS.availablePermits() == threads);
+        if (answeredTwice) {
+            throw new AssertionError("a provider that returned late answered again");
+        }
+        System.out.println("ok terminal: hung providers lock out no later input");
+    }
+
+    /** The keyboard's grant for {@code content}: counts its takes and releases. */
+    private static int[] grant(InputContentInfo content, boolean broken) {
+        int[] calls = new int[2];
+        try {
+            Class<?> token =
+                    Class.forName("com.android.internal.inputmethod.IInputContentUriToken");
+            Object grant = Proxy.newProxyInstance(token.getClassLoader(), new Class<?>[] {token},
+                    (proxy, method, args) -> {
+                        synchronized (calls) {
+                            if (method.getName().equals("take")) {
+                                calls[0]++;
+                            } else if (method.getName().equals("release")) {
+                                calls[1]++;
+                                if (broken) {
+                                    throw new IllegalStateException("no such grant");
+                                }
+                            }
+                        }
+                        return null;
+                    });
+            Method set = InputContentInfo.class.getDeclaredMethod("setUriToken", token);
+            set.setAccessible(true);
+            set.invoke(content, grant);
+        } catch (ReflectiveOperationException e) {
+            throw new AssertionError(e);
+        }
+        return calls;
+    }
+
+    private static int released(int[] calls) {
+        synchronized (calls) {
+            return calls[1];
+        }
+    }
+
+    /**
+     * The keyboard's grant is taken once and given back once, also when the provider
+     * returns after it was given up, and when giving it back fails.
+     */
+    private static void grantsAreGivenBack() {
+        start(false, "");
+        Keyboard k = new Keyboard("grants");
+        int threads = StencilActivity.PICTURE_THREADS.availablePermits();
+        for (String item : new String[] {"7", "deaf"}) {
+            for (boolean broken : new boolean[] {false, true}) {
+                String name = item + (broken ? ", a broken grant" : "");
+                deaf = new CountDownLatch(1);
+                InputContentInfo content = content(item, "image/png");
+                int[] calls = grant(content, broken);
+                if (!k.ic().commitContent(content,
+                        InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION, null)) {
+                    throw new AssertionError("refused " + name);
+                }
+                int id = places.get(places.size() - 1);
+                expectRead(name, id, StencilActivity.PICTURE_READ_MS + 1000,
+                        item.equals("deaf") ? NONE : 7);
+                until("giving back the grant of " + name, 1000, () -> released(calls) > 0);
+                deaf.countDown();
+                until("the end of " + name, 2000,
+                        () -> StencilActivity.PICTURE_THREADS.availablePermits() == threads);
+                // What a late return does comes right after it gave its thread back.
+                SystemClock.sleep(50);
+                if (calls[0] != 1 || released(calls) != 1 || answeredTwice) {
+                    throw new AssertionError(name + ": taken " + calls[0] + ", given back "
+                            + released(calls) + " times, answered twice: " + answeredTwice);
+                }
+            }
+        }
+        System.out.println("ok terminal: grants are given back once");
     }
 
     /** A keyboard can't have the activity read its own package's providers. */
@@ -1164,11 +1335,18 @@ public final class ImeReplayTest {
                 },
                 () -> picturesKeepTheirPlace(field),
                 () -> {
+                    if (!lagged) {
+                        pictureToggleKeepsTheWord(field);
+                    }
+                },
+                () -> {
                     // Neither depends on the mode.
                     if (field && !lagged) {
                         restartDuringRead();
                         ownProviders();
                         brokenProviders();
+                        hungProviders();
+                        grantsAreGivenBack();
                     }
                 },
             };

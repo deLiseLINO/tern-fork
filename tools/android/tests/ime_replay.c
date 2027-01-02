@@ -1,7 +1,7 @@
 // The native side of StencilActivity for ImeReplayTest: nativeEdit hands each
 // edit to the test's simulated native field (ImeReplayTest.edit) instead of
-// the app's queue, and nativePictureRead each picture read to
-// ImeReplayTest.pictureRead.
+// the app's queue, nativePictureRead each picture read to
+// ImeReplayTest.pictureRead, and nativePictureRoom asks ImeReplayTest.room.
 #include <jni.h>
 #include <string.h>
 
@@ -33,6 +33,19 @@ JNIEXPORT void JNICALL Java_so_stencil_platform_StencilActivity_nativePictureRea
 		(*env)->CallStaticVoidMethod(env, test, read, id, bytes);
 	}
 	(*env)->DeleteLocalRef(env, test);
+}
+
+JNIEXPORT jboolean JNICALL Java_so_stencil_platform_StencilActivity_nativePictureRoom(
+		JNIEnv *env, jclass activity) {
+	(void)activity;
+	jclass test = (*env)->FindClass(env, "so/stencil/platform/ImeReplayTest");
+	if (test == NULL) {
+		return JNI_FALSE;
+	}
+	jfieldID room = (*env)->GetStaticFieldID(env, test, "room", "Z");
+	jboolean has = room != NULL ? (*env)->GetStaticBooleanField(env, test, room) : JNI_FALSE;
+	(*env)->DeleteLocalRef(env, test);
+	return has;
 }
 
 // Only the PNGs the test inserts are of a type programs read.

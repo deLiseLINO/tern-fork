@@ -823,10 +823,10 @@ fn paste(app: &mut Tern, to: super::Paste, clipboard: &dyn stencil_window::Clipb
 	app.render();
 }
 
-/// A paste into the focused draft editor: its program takes files and
+/// A paste into the focused draft's text: its program takes files and
 /// pictures; text is the editor's own.
 fn paste_draft(app: &mut Tern, clipboard: &dyn stencil_window::Clipboard) -> bool {
-	if super::draft::focused(app).is_none() || super::draft::value_focused(app) {
+	if super::draft::focused_composer(app).is_none() {
 		return false;
 	}
 	if let Some(reader) = clipboard.detach() {
@@ -1189,12 +1189,13 @@ fn read_paste(app: &mut Tern, reader: Box<dyn stencil_window::Clipboard + Send>,
 	// A pane's or a draft's paste reads what it hands on; the others read
 	// everything any route reads, to run in memory.
 	let whole = !matches!(landing, Landing::Pane(_) | Landing::Draft);
+	let inserted = reader.inserted();
 	stencil_window::read_clipboard(
 		&mut app.ui,
 		root,
 		reader,
 		move |clipboard| {
-			if clipboard.withdrawn() {
+			if inserted && clipboard.types().is_empty() {
 				None
 			} else if whole {
 				Some(read_ahead(clipboard))
@@ -1202,7 +1203,9 @@ fn read_paste(app: &mut Tern, reader: Box<dyn stencil_window::Clipboard + Send>,
 				Some(pane_data(clipboard))
 			}
 		},
-		move |doc, data| super::defer(doc, move |app| land_paste(app, landing, block, read, data)),
+		move |doc, data| {
+			super::defer(doc, move |app| land_paste(app, landing, block, read, inserted, data));
+		},
 	);
 }
 
@@ -1226,24 +1229,30 @@ fn read_ahead(clipboard: &dyn stencil_window::Clipboard) -> ClipboardData {
 
 /// Lands a paste [`read_paste`] read: `data` where `landing` says, while
 /// the block focused when the paste was asked (`block`) still is; dropped
-/// (logged) otherwise, as a pane's paste is when its pane closed. Without
-/// `data` ([`stencil_window::Clipboard::withdrawn`]) nothing lands, and the
-/// input that waited for it goes on.
+/// (logged) otherwise, as a pane's paste is when its pane closed. A picture
+/// the host's keyboard inserted ([`stencil_window::Clipboard::inserted`])
+/// lands in its place or not at all: it is dropped when it never came (no
+/// `data`), or when the input behind it went on.
 fn land_paste(
 	app: &mut Tern,
 	landing: Landing,
 	block: Option<u64>,
 	read: Option<u64>,
+	inserted: bool,
 	data: Option<ClipboardData>,
 ) {
 	if let Landing::Pane(pane) = landing {
 		// The clipboard reader answers in request order, including for one pane.
 		if let Some(id) = read {
-			if let Some(data) = data {
-				Pastes::land_reading(&mut app.ui, pane, id, data);
-			} else {
-				tracing::info!(pane, "what was pasted never came: paste discarded");
-				Pastes::expire(&mut app.ui, pane, id);
+			let waiting = Pastes::waits(&mut app.ui, pane, id);
+			match data {
+				Some(data) if waiting || !inserted => {
+					Pastes::land_reading(&mut app.ui, pane, id, data);
+				},
+				_ => {
+					tracing::info!(pane, "the keyboard's picture came too late or never: discarded");
+					Pastes::expire(&mut app.ui, pane, id);
+				},
 			}
 			advance(app, pane);
 			app.render();
@@ -1251,22 +1260,17 @@ fn land_paste(
 		return;
 	}
 	let Some(data) = data else {
-		tracing::info!("what was pasted never came: paste discarded");
+		tracing::info!("the keyboard's picture never came: discarded");
 		return;
 	};
-	if app.session.focus_id() != block {
+	let moved = app.session.focus_id() != block
+		|| matches!(landing, Landing::Draft) && super::draft::focused_composer(app).is_none();
+	if moved {
 		tracing::info!("focus moved before the clipboard was read: paste discarded");
 		return;
 	}
 	match landing {
 		Landing::Pane(_) => {},
-		Landing::Draft
-			if super::draft::focused(app).is_none() || super::draft::value_focused(app) =>
-		{
-			tracing::info!(
-				"the draft editor lost focus before the clipboard was read: paste discarded"
-			);
-		},
 		Landing::Draft => {
 			let text = data.text.clone().filter(|t| !t.is_empty());
 			if !finish_draft_paste(app, data)
@@ -1320,6 +1324,15 @@ impl Pastes {
 
 	fn queue(doc: &mut Document, pane: u64) -> Option<&mut VecDeque<PaneInput>> {
 		doc.state_mut::<Self>(doc.root())?.queue.get_mut(&pane)
+	}
+
+	/// Whether input for pane `pane` still waits for its read `id`.
+	fn waits(doc: &mut Document, pane: u64, id: u64) -> bool {
+		Self::queue(doc, pane).is_some_and(|queue| {
+			queue
+				.iter()
+				.any(|item| matches!(item, PaneInput::Reading { id: current, .. } if *current == id))
+		})
 	}
 
 	/// Queues the `data` pane `pane`'s read `id` answered: in the read's place,
@@ -1838,22 +1851,16 @@ fn paste_doc(app: &mut Tern, clipboard: &dyn stencil_window::Clipboard) -> bool 
 	true
 }
 
-/// Whether a picture pasted now through Edit ▸ Paste ([`paste_doc`], Carly's
-/// field before it) goes somewhere. A notebook's cell and the SQLite grid take
-/// pictures only from their own Paste ([`paste_asked`]), so they don't count.
+/// Whether a picture the host's keyboard inserts now goes somewhere: into a
+/// rendered note, or to the program of the focused pane or of the draft being
+/// edited over it.
 fn takes_pictures(app: &Tern) -> bool {
-	if super::carly::attach::takes_paste(app)
-		|| super::canvas::takes_paste(app)
-		|| super::file::inserts_image(app)
-	{
+	if super::file::inserts_image(app) {
 		return true;
 	}
-	let pane = if super::draft::focused(app).is_some() {
-		super::draft::focused_composer(app)
-	} else {
-		// A composition in progress doesn't change what the pane takes.
-		super::composer::grid_focus(app).map(|(pane, _)| pane)
-	};
+	// A composition in progress doesn't change what the pane takes.
+	let pane = super::draft::focused_composer(app)
+		.or_else(|| super::composer::grid_focus(app).map(|(pane, _)| pane));
 	pane.is_some_and(|pane| pane_takes_pictures(app, pane))
 }
 
@@ -3591,8 +3598,8 @@ mod tests {
 				.collect()
 		}
 
-		fn withdrawn(&self) -> bool {
-			self.bytes().is_none()
+		fn inserted(&self) -> bool {
+			true
 		}
 
 		fn detach(&self) -> Option<Box<dyn stencil_window::Clipboard + Send>> {
@@ -3661,6 +3668,64 @@ mod tests {
 		press_return(&mut app);
 		drop(answer);
 		assert_eq!(heard(&mut app, &rx), [Sent::Typed(b"\r".to_vec())]);
+	}
+
+	/// A picture that came in time but waited behind a stalled clipboard until
+	/// Return went ahead is dropped, not pasted into the next prompt; the
+	/// clipboard's own paste still lands late.
+	#[test]
+	fn a_picture_whose_place_expired_is_dropped() {
+		let (mut app, _, rx) = program(b"\x1b[?5522h");
+		let (hold, gate) = flume::bounded::<()>(0);
+		let (answer, picked) = Picked::new();
+		answer.send(b"\x89PNG\r\n\x1a\n".to_vec()).unwrap();
+		rx.drain().for_each(drop);
+		assert!(Doc::paste(&mut app, &Stalled { gate: gate.clone(), text: "late" }));
+		assert!(Doc::paste(&mut app, &picked));
+		press_return(&mut app);
+		app.ui.set_time(app.ui.now + READ_WAIT_MS);
+		app.ui.run_callbacks();
+		assert_eq!(heard(&mut app, &rx), [Sent::Typed(b"\r".to_vec())]);
+		drop(hold);
+		// Read after the picture, so the picture was dealt with once this lands.
+		assert!(Doc::paste(&mut app, &Stalled { gate, text: "after" }));
+		let pasted = |text: &str| Sent::Pasted(text.to_owned(), Vec::new());
+		let mut sent = Vec::new();
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while !sent.contains(&pasted("after")) {
+			assert!(Instant::now() < deadline, "the last paste never landed: {sent:?}");
+			app.ui.drain_work();
+			app.drain_deferred();
+			sent.extend(rx.drain());
+			thread::sleep(Duration::from_millis(10));
+		}
+		assert_eq!(sent, [pasted("late"), pasted("after")]);
+	}
+
+	/// A composer's draft takes pictures for its program in its text, not in
+	/// the find bar over it.
+	#[test]
+	fn a_drafts_find_bar_takes_no_pictures() {
+		use super::super::draft;
+
+		let (mut app, pane, rx) = program(b"\x1b[?5522h");
+		draft::tests::compose(&mut app, pane, "draft");
+		app.render();
+		let offers = |app: &mut Tern| {
+			publish_pictures(app);
+			let input = app.ui.focused().expect("a focused input");
+			(input, app.ui.takes_pictures(input))
+		};
+		let (text, takes) = offers(&mut app);
+		assert!(takes, "the draft's text takes pictures");
+		draft::run_code_chord(&mut app, stencil_code::keys::Chord::Find(true));
+		let (find, takes) = offers(&mut app);
+		assert_ne!(find, text, "the find bar has the keys");
+		assert!(!takes, "the find bar offers to take pictures");
+		rx.drain().for_each(drop);
+		let (_answer, picked) = Picked::new();
+		assert!(!Doc::paste(&mut app, &picked), "the find bar's paste went to the program");
+		assert!(rx.is_empty());
 	}
 
 	/// The focused input takes pictures only while its program reads pastes;
