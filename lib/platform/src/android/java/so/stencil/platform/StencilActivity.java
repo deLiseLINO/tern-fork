@@ -959,21 +959,12 @@ public final class StencilActivity extends NativeActivity {
 
     /**
      * {@code bytes}, a picture of a type native code doesn't read (HEIC), as a JPEG, or
-     * as a PNG when it has transparency; null when the system can't decode it either
-     * or it is too large. Called by native code on its thread for a copied picture
+     * as a PNG when it has transparency; null when the system can't decode it
+     * either. Called by native code on its thread for a copied picture
      * (clipboard.rs), and on their own threads for a keyboard's pictures.
      */
     public static byte[] transcodePicture(byte[] bytes) {
         try {
-            BitmapFactory.Options size = new BitmapFactory.Options();
-            size.inJustDecodeBounds = true;
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, size);
-            if (Math.max(size.outWidth, size.outHeight) > MAX_PICTURE_SIDE
-                    || (long) size.outWidth * size.outHeight > MAX_PICTURE_PIXELS) {
-                Log.w(TAG, "a picture is too large to re-encode: "
-                        + size.outWidth + "x" + size.outHeight);
-                return null;
-            }
             Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
             if (bitmap == null) {
                 return null;
@@ -1119,8 +1110,8 @@ public final class StencilActivity extends NativeActivity {
     }
 
     /**
-     * Whether {@code uri} is content another app serves. A file link, or one to Tern's
-     * own providers, would have Tern send its private files on the asker's behalf.
+     * Whether {@code uri} is content another app serves. A file link, or one to this
+     * app's own providers, would have it send its private files on the asker's behalf.
      */
     private boolean servedByAnotherApp(Uri uri) {
         String authority = uri.getAuthority();
@@ -1645,7 +1636,7 @@ public final class StencilActivity extends NativeActivity {
     static final int PICTURE_READ_MS = 1800;
     // The largest picture file read from a keyboard.
     static final int MAX_PICTURE_BYTES = 32 << 20;
-    // The largest picture decoded (inserted.rs LIMITS).
+    // The largest picture of a keyboard's decoded (inserted.rs LIMITS).
     private static final int MAX_PICTURE_SIDE = 16384;
     private static final long MAX_PICTURE_PIXELS = 64L << 20;
     // Threads reading pictures, of all inputs together. Native code bounds the pictures
@@ -1698,7 +1689,7 @@ public final class StencilActivity extends NativeActivity {
             try {
                 bytes = read();
                 if (nativePictureType(bytes) == null) {
-                    bytes = transcodePicture(bytes);
+                    bytes = tooLarge(bytes) ? null : transcodePicture(bytes);
                 }
             } catch (IOException | ErrnoException | RuntimeException | OutOfMemoryError e) {
                 bytes = null;
@@ -1709,6 +1700,19 @@ public final class StencilActivity extends NativeActivity {
                 reads.release();
                 finish(bytes);
             }
+        }
+
+        private static boolean tooLarge(byte[] bytes) {
+            BitmapFactory.Options size = new BitmapFactory.Options();
+            size.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, size);
+            boolean large = Math.max(size.outWidth, size.outHeight) > MAX_PICTURE_SIDE
+                    || (long) size.outWidth * size.outHeight > MAX_PICTURE_PIXELS;
+            if (large) {
+                Log.w(TAG, "the keyboard's picture is too large to re-encode: "
+                        + size.outWidth + "x" + size.outHeight);
+            }
+            return large;
         }
 
         private void expire() {

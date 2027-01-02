@@ -25,6 +25,7 @@ use stencil_filetype::{
 	clipboard::{Text, picture_from_mime},
 	mime,
 };
+use stencil_image::Limits;
 
 use super::inserted::decode;
 use crate::{ClipboardData, Image};
@@ -451,7 +452,7 @@ fn picture_image(
 	picture: &Picture,
 ) -> Option<Image> {
 	let bytes = picture_bytes(env, activity, clip, picture)?;
-	if let Some(image) = decode(&bytes) {
+	if let Some(image) = decode(&bytes, Limits::NONE) {
 		return Some(image);
 	}
 	let transcoded = transcode(env, activity, &bytes);
@@ -459,7 +460,7 @@ fn picture_image(
 		tracing::debug!(mime = %picture.mime, "the system cannot decode the clipboard picture");
 		return None;
 	};
-	decode(&transcoded)
+	decode(&transcoded, Limits::NONE)
 }
 
 /// Converts a nullable Java String using JNI's modified-UTF-8 decoder.

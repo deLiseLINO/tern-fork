@@ -10,7 +10,7 @@ use stencil_filetype::clipboard::sniff_picture;
 
 use crate::{ClipboardData, Image};
 
-/// The largest picture decoded here.
+/// The largest picture of a keyboard's decoded.
 const LIMITS: stencil_image::Limits =
 	stencil_image::Limits { side: 16_384, pixels: 64 * 1024 * 1024 };
 
@@ -86,7 +86,7 @@ impl crate::Clipboard for Inserted {
 
 	fn data(&self) -> ClipboardData {
 		ClipboardData {
-			image: self.picture().and_then(|(_, bytes)| decode(bytes)),
+			image: self.picture().and_then(|(_, bytes)| decode(bytes, LIMITS)),
 			..ClipboardData::default()
 		}
 	}
@@ -118,10 +118,10 @@ impl crate::Clipboard for Inserted {
 }
 
 /// The size and straight-alpha pixels of `bytes`, in a format stencil-image
-/// reads and within [`LIMITS`], as an image at scale 1.
-pub(super) fn decode(bytes: &[u8]) -> Option<Image> {
+/// reads and within `limits`, as an image at scale 1.
+pub(super) fn decode(bytes: &[u8], limits: stencil_image::Limits) -> Option<Image> {
 	let format = stencil_image::Format::sniff(bytes)?;
-	let image = stencil_image::decode(format, bytes, LIMITS)
+	let image = stencil_image::decode(format, bytes, limits)
 		.inspect_err(|error| tracing::debug!(%error, "cannot decode the picture"))
 		.ok()?;
 	Some(Image {

@@ -1056,6 +1056,10 @@ public final class ImeReplayTest {
         // The byte a JPEG file has where the other pictures have their number.
         expectRead("a picture programs don't read", insert(k, "small"), wait, 'I');
         expectRead("one too wide to decode", insert(k, "wide"), wait, NONE);
+        // That limit is the keyboard's alone: a copied picture is pasted whatever its size.
+        if (StencilActivity.transcodePicture(Pictures.bitmap(16385)) == null) {
+            throw new AssertionError("a wide copied picture was not re-encoded");
+        }
         room = false;
         opened.clear();
         try {
